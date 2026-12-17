@@ -84,12 +84,13 @@ namespace Zafuse{
         private int startup_status;
         // MAIN PROCCESS FIELDS
         // ======================================================================================================
-        private readonly TS_Comparer TSComparer = new TS_Comparer();
+        private int _analysisVersion;
+        private string _completedAnalysisPath;
+        private bool _exportInProgress;
         private readonly Dictionary<string, string> LangPaths = new Dictionary<string, string>();
         private readonly Dictionary<string, string> ManuelLangPaths = new Dictionary<string, string>();
         private readonly SemaphoreSlim _renderSemaphore = new SemaphoreSlim(1, 1);
         private bool _suppressSelectionChanged = false;
-        private bool _isFirstKeyNavigation = true;
         private bool _isSelectionProcessing = false;
         private string selectedProccessPath = null;
         // ======================================================================================================
@@ -437,12 +438,12 @@ namespace Zafuse{
                 }else{
                     SelDGV.ClearSelection();
                     selectedProccessPath = null;
-                    _isFirstKeyNavigation = true;
                     await RenderResults();
                 }
                 return;
             }
-            if ((e.KeyCode == Keys.Up || e.KeyCode == Keys.Down) && !SelDGV.Focused){
+            if ((e.KeyCode == Keys.Up || e.KeyCode == Keys.Down) && e.Modifiers == Keys.None &&
+                !SelDGV.ContainsFocus && !MainDGV.ContainsFocus && ActiveControl != MainDGV && !HeaderMenu.ContainsFocus){
                 if (this.ActiveControl is TextBox){
                     return;
                 }
@@ -455,37 +456,24 @@ namespace Zafuse{
         // SEL DGV KEYBOARD NAVIGATION
         // ======================================================================================================
         private async void SelDGV_KeyDown(object sender, KeyEventArgs e){
-            if (e.KeyCode == Keys.Up || e.KeyCode == Keys.Down){
-                e.Handled = true;
-                if (_isSelectionProcessing) return;
-                int rowCount = SelDGV.Rows.Count;
-                if (rowCount == 0) return;
-                try{
-                    _isSelectionProcessing = true;
-                    if (_isFirstKeyNavigation || SelDGV.CurrentCell == null){
-                        _isFirstKeyNavigation = false;
-                        SelDGV.ClearSelection();
-                        SelDGV.Rows[0].Selected = true;
-                        SelDGV.CurrentCell = SelDGV.Rows[0].Cells[0];
-                        SelDGV.FirstDisplayedScrollingRowIndex = 0;
-                        await PerformSelDGVSelection(0);
-                        return;
-                    }
-                    int currentIndex = SelDGV.CurrentCell.RowIndex;
-                    int newIndex;
-                    if (e.KeyCode == Keys.Down){
-                        newIndex = (currentIndex + 1) % rowCount;
-                    }else{
-                        newIndex = (currentIndex - 1 + rowCount) % rowCount;
-                    }
-                    SelDGV.ClearSelection();
-                    SelDGV.Rows[newIndex].Selected = true;
-                    SelDGV.CurrentCell = SelDGV.Rows[newIndex].Cells[0];
-                    SelDGV.FirstDisplayedScrollingRowIndex = newIndex;
-                    await PerformSelDGVSelection(newIndex);
-                }finally{
-                    _isSelectionProcessing = false;
-                }
+            if ((e.KeyCode != Keys.Up && e.KeyCode != Keys.Down) || e.Modifiers != Keys.None) return;
+            int rowCount = SelDGV.Rows.Count;
+            if (rowCount == 0) return;
+            e.Handled = e.SuppressKeyPress = true;
+            if (_isSelectionProcessing) return;
+            try{
+                _isSelectionProcessing = true;
+                int direction = e.KeyCode == Keys.Down ? 1 : -1;
+                int current = SelDGV.SelectedRows.Count == 0 ? -1 : SelDGV.SelectedRows[0].Index;
+                int next = current < 0 ? (direction > 0 ? 0 : rowCount - 1) :
+                    (current + direction + rowCount) % rowCount;
+                SelDGV.CurrentCell = SelDGV.Rows[next].Cells[0];
+                SelDGV.ClearSelection();
+                SelDGV.Rows[next].Selected = true;
+                if (!SelDGV.Rows[next].Displayed) SelDGV.FirstDisplayedScrollingRowIndex = next;
+                await PerformSelDGVSelection(next);
+            }finally{
+                _isSelectionProcessing = false;
             }
         }
         // SEL DGV SELECTION HELPER
@@ -516,7 +504,6 @@ namespace Zafuse{
             LangPaths.Remove(folderName);
             SelDGV.Rows.Remove(row);
             RemovePathFromSettings(folderName);
-            TSComparer.Parsers.Clear();
             if (SelDGV.Rows.Count > 0){
                 SelDGV.FirstDisplayedScrollingRowIndex = 0;
             }
@@ -526,11 +513,37 @@ namespace Zafuse{
         }
         // MANUAL PATH SAVE AND LOADA
         // ======================================================================================================
+        private const string EncodedManualPathPrefix = "v2:";
+
+        private static string PackManualPath(string name,string path){
+            if (name.IndexOf(';') < 0 && path.IndexOf(';') < 0) return name + "|" + path;
+            return EncodedManualPathPrefix + Convert.ToBase64String(Encoding.UTF8.GetBytes(name + "\0" + path));
+        }
+
+        private static bool TryUnpackManualPath(string entry,out string name,out string path){
+            name = path = "";
+            int separator = entry.IndexOf('|');
+            if (separator > 0 && separator < entry.Length - 1){
+                name = entry.Substring(0,separator);
+                path = entry.Substring(separator + 1);
+                return path.IndexOf('|') < 0;
+            }
+            if (!entry.StartsWith(EncodedManualPathPrefix,StringComparison.Ordinal)) return false;
+            try{
+                string data = Encoding.UTF8.GetString(Convert.FromBase64String(entry.Substring(EncodedManualPathPrefix.Length)));
+                int split = data.IndexOf('\0');
+                if (split <= 0 || split >= data.Length - 1 || data.IndexOf('\0',split + 1) >= 0) return false;
+                name = data.Substring(0,split);
+                path = data.Substring(split + 1);
+                return true;
+            }catch (FormatException){ return false; }
+        }
+
         private void SaveManuelPath(string name, string path){
             try{
                 TSSettingsModule save = new TSSettingsModule(ts_sf);
                 string existing = save.TSReadSettings(ts_settings_container, "ManuelPaths");
-                string newValue = existing + (string.IsNullOrEmpty(existing) ? "" : ";") + $"{name}|{path}";
+                string newValue = existing + (string.IsNullOrEmpty(existing) ? "" : ";") + PackManualPath(name,path);
                 save.TSWriteSettings(ts_settings_container, "ManuelPaths", newValue);
             }catch { }
         }
@@ -541,9 +554,8 @@ namespace Zafuse{
                 string rawPaths = read.TSReadSettings(ts_settings_container, "ManuelPaths");
                 if (string.IsNullOrEmpty(rawPaths)) return;
                 foreach (var entry in rawPaths.Split(';')){
-                    var parts = entry.Split('|');
-                    if (parts.Length == 2 && Directory.Exists(parts[1])){
-                        ManuelLangPaths[parts[0]] = parts[1];
+                    if (TryUnpackManualPath(entry,out string name,out string path) && Directory.Exists(path)){
+                        ManuelLangPaths[name] = path;
                     }
                 }
             }catch{ }
@@ -553,7 +565,8 @@ namespace Zafuse{
                 TSSettingsModule settings = new TSSettingsModule(ts_sf);
                 string rawPaths = settings.TSReadSettings(ts_settings_container, "ManuelPaths");
                 if (string.IsNullOrEmpty(rawPaths)) return;
-                var entries = rawPaths.Split(';').Select(e => e.Split('|')).Where(p => p.Length == 2 && p[0] != nameToRemove).Select(p => $"{p[0]}|{p[1]}").ToList();
+                var entries = rawPaths.Split(';').Where(entry => !TryUnpackManualPath(entry,out string name,out _) ||
+                    !string.Equals(name,nameToRemove,StringComparison.Ordinal)).ToList();
                 if (entries.Count > 0){
                     settings.TSWriteSettings(ts_settings_container, "ManuelPaths", string.Join(";", entries));
                 }else{
@@ -570,7 +583,8 @@ namespace Zafuse{
             SectionMismatch,         // Same key exists under different section headers in different files
             PlaceholderSymbolError,  // Mismatch in number of placeholders ({0}, %s), punctuation (. , ! ?), or quotes (" ')
             CommentMismatch,         // Comments (;) differ between languages for the same line
-            LineCountDifference      // Total physical line count differs between files
+            LineCountDifference,
+            InvalidInput
         }
         // RENDER RESULTS
         // ======================================================================================================
@@ -578,164 +592,169 @@ namespace Zafuse{
             int rowIndex = MainDGV.Rows.Add(line == -1 ? "-" : line.ToString(), typeText, key, details);
             MainDGV.Rows[rowIndex].Tag = type;
         }
-        private async Task RenderResults(){
-            if (!await _renderSemaphore.WaitAsync(0)){
-                return;
+        private sealed class AnalysisRow{
+            internal int Line;
+            internal AnalysisErrorType Type;
+            internal string Key, Details, Title;
+            internal AnalysisRow(int line, AnalysisErrorType type, string key, string details, string title){
+                Line = line; Type = type; Key = key; Details = details; Title = title;
             }
-            TSGetLangs software_lang = new TSGetLangs(lang_path);
-            string oldTitle = this.Text;
-            this.Text = string.Format(software_lang.TSReadLangs("ZafuseMain", "zm_t_analysis"), oldTitle);
-            //
-            string missingKeyText = software_lang.TSReadLangs("ZafuseMain", "zm_e_missing_key");
-            string duplicateKeyText = software_lang.TSReadLangs("ZafuseMain", "zm_e_repeat_key");
-            string sectionMismatchText = software_lang.TSReadLangs("ZafuseMain", "zm_e_different_section");
-            string placeholderErrorText = software_lang.TSReadLangs("ZafuseMain", "zm_e_placeholder");
-            string numberErrorText = software_lang.TSReadLangs("ZafuseMain", "zm_e_number");
-            string punctuationErrorText = software_lang.TSReadLangs("ZafuseMain", "zm_e_punctuation");
-            string quoteErrorText = software_lang.TSReadLangs("ZafuseMain", "zm_e_quote");
-            string commentMismatchText = software_lang.TSReadLangs("ZafuseMain", "zm_e_different_comment");
-            string lineCountDiffText = software_lang.TSReadLangs("ZafuseMain", "zm_e_different_row_count");
-            string pL = software_lang.TSReadLangs("ZafuseMain", "zm_ep_placeholder");
-            string missingKeyDetailFormat = software_lang.TSReadLangs("ZafuseMain", "zm_e_target_file_null");
-            string duplicateKeyDetailFormat = software_lang.TSReadLangs("ZafuseMain", "zm_e_file");
-            string commentDetailFormat = software_lang.TSReadLangs("ZafuseMain", "zm_e_different_files");
-            string lineCountDetailFormat = software_lang.TSReadLangs("ZafuseMain", "zm_e_row_total");
-            //
+        }
+
+        private static string ReadAnalyzerTemplate(TSGetLangs language,AnalysisMessage message) =>
+            language.TSReadLangs("ZafuseAnalyzer","za_" + message);
+
+        private static Dictionary<AnalysisMessage,string> ReadAnalyzerTemplates(TSGetLangs language) =>
+            Enum.GetValues(typeof(AnalysisMessage)).Cast<AnalysisMessage>()
+                .ToDictionary(message => message,message => ReadAnalyzerTemplate(language,message));
+
+        private static string FormatAnalyzerText(string template,object argument) =>
+            argument == null ? template : string.Format(template,argument);
+
+        private async Task RenderResults(){
+            int version = ++_analysisVersion;
+            if (SelDGV.SelectedRows.Count > 0)
+                selectedProccessPath = SelDGV.SelectedRows[0].Cells["Path"].Value?.ToString();
+            string path = selectedProccessPath;
+            bool placeholders = caPlaceholders.Checked, punctuation = caPunctuationMarks.Checked, quotes = caNailSigns.Checked;
+            bool numbers = caNumbers.Checked, comments = caCommentLines.Checked;
+            string languagePath = lang_path;
+
+            _completedAnalysisPath = null;
+            BtnGenReport.Enabled = false;
+            MainDGV.Rows.Clear();
+            await _renderSemaphore.WaitAsync();
+            string oldTitle = null;
+            TSGetLangs language = null;
             try{
-                MainDGV.Rows.Clear();
-                int checkPlaceholders = 0, checkPunctuation = 0, checkQuotes = 0;
-                bool checkNums = false;
-                bool checkComments = false;
-                this.Invoke(new Action(() => {
-                    if (SelDGV.SelectedRows.Count > 0){
-                        selectedProccessPath = SelDGV.SelectedRows[0].Cells["Path"].Value?.ToString();
-                    }
-                    checkPlaceholders = caPlaceholders.Checked ? 1 : 0;
-                    checkPunctuation = caPunctuationMarks.Checked ? 1 : 0;
-                    checkQuotes = caNailSigns.Checked ? 1 : 0;
-                    checkNums = caNumbers.Checked;
-                    checkComments = caCommentLines.Checked;
-                    MainDGV.SuspendLayout();
-                }));
-                if (string.IsNullOrEmpty(selectedProccessPath)){
-                    this.Invoke(new Action(() => {
-                        MainDGVAddRowHelper(-1, AnalysisErrorType.None, software_lang.TSReadLangs("ZafuseMain", "zm_e_info"), software_lang.TSReadLangs("ZafuseMain", "zm_e_select_pending_msg"), software_lang.TSReadLangs("ZafuseMain", "zm_e_select_pending"));
-                        MainDGV.ClearSelection();
-                    }));
+                if (version != _analysisVersion || IsDisposed || Disposing) return;
+                language = new TSGetLangs(languagePath);
+                string T(string key) => language.TSReadLangs("ZafuseMain", key);
+                if (string.IsNullOrEmpty(path)){
+                    MainDGVAddRowHelper(-1, AnalysisErrorType.None, T("zm_e_info"), T("zm_e_select_pending_msg"), T("zm_e_select_pending"));
                     return;
                 }
-                await Task.Run(() => TSComparer.LoadFolder(selectedProccessPath));
+                oldTitle = this.Text;
+                this.Text = string.Format(T("zm_t_analysis"), oldTitle);
+                var labels = new Dictionary<string, string>(StringComparer.Ordinal);
+                foreach (string key in new[]{
+                    "zm_e_missing_key","zm_e_repeat_key","zm_e_different_section","zm_e_placeholder","zm_e_number",
+                    "zm_e_punctuation","zm_e_quote","zm_e_different_comment","zm_e_different_row_count",
+                    "zm_ep_placeholder","zm_e_target_file_null","zm_e_file","zm_e_row_total"
+                }) labels.Add(key, T(key));
+                var templates = ReadAnalyzerTemplates(language);
+                var rows = await Task.Run(() => AnalyzeFolder(path, placeholders, punctuation, quotes, numbers, comments, labels, templates));
+                if (IsDisposed || Disposing || version != _analysisVersion) return;
+                MainDGV.SuspendLayout();
                 try{
-                    var lineMap = TSComparer.GetKeyLineNumbers();
-                    // Get line number from first file that contains the key, or -1 if not found
-                    int GetFirstFileLine(string key){
-                        if (!lineMap.ContainsKey(key)) return -1;
-                        var firstFile = lineMap[key].FirstOrDefault();
-                        return firstFile.Value;
-                    }
-                    // Collect all rows first for batch update
-                    var rowsToAdd = new List<Action>();
-                    // Missing keys
-                    foreach (var kvp in TSComparer.GetMissingKeys()){
-                        int lineNum = GetFirstFileLine(kvp.Key);
-                        string details = string.Format(missingKeyDetailFormat, string.Join(", ", kvp.Value));
-                        rowsToAdd.Add(() => MainDGVAddRowHelper(lineNum, AnalysisErrorType.MissingKey, kvp.Key, details, missingKeyText));
-                    }
-                    // Duplicate keys
-                    foreach (var kvp in TSComparer.GetDuplicateKeys()){
-                        foreach (var keyInfo in kvp.Value){
-                            string duplicateKey = keyInfo.Contains(".") ? keyInfo.Substring(keyInfo.IndexOf('.') + 1) : keyInfo;
-                            int lineNum = GetFirstFileLine(duplicateKey);
-                            string details = string.Format(duplicateKeyDetailFormat, kvp.Key);
-                            rowsToAdd.Add(() => MainDGVAddRowHelper(lineNum, AnalysisErrorType.DuplicateKey, keyInfo, details, duplicateKeyText));
-                        }
-                    }
-                    // Section mismatches
-                    foreach (var kvp in TSComparer.GetSectionMismatches()){
-                        int lineNum = GetFirstFileLine(kvp.Key);
-                        string sectionsInfo = string.Join(" | ", kvp.Value.Select(v => $"{v.Key}: {v.Value}"));
-                        rowsToAdd.Add(() => MainDGVAddRowHelper(lineNum, AnalysisErrorType.SectionMismatch, kvp.Key, sectionsInfo, sectionMismatchText));
-                    }
-                    // Dynamic Content Analysis - RESPECT CHECKBOX STATES
-                    var placeholders = TSComparer.GetPlaceholderMismatches(checkPlaceholders > 0, checkPunctuation > 0, checkQuotes > 0, checkNums);
-                    foreach (var kvp in placeholders){
-                        int lineNum = GetFirstFileLine(kvp.Key);
-                        var counts = kvp.Value.Values;
-                        var first = counts.First();
-                        // Only report mismatches for enabled checks
-                        List<string> errorParts = new List<string>();
-                        if (checkPlaceholders > 0 && counts.Any(c => c.Placeholders != first.Placeholders || c.PlaceholderSignature != first.PlaceholderSignature))
-                            errorParts.Add(placeholderErrorText);
-                        if (checkNums && counts.Any(c => c.Numbers != first.Numbers || c.NumberSignature != first.NumberSignature))
-                            errorParts.Add(numberErrorText);
-                        if (checkPunctuation > 0 && counts.Any(c => c.Punctuation != first.Punctuation))
-                            errorParts.Add(punctuationErrorText);
-                        if (checkQuotes > 0 && counts.Any(c => c.Quotes != first.Quotes))
-                            errorParts.Add(quoteErrorText);
-                        // Skip if no actual mismatches (should not happen, but safety check)
-                        if (errorParts.Count == 0) continue;
-                        string dynamicErrorTitle = string.Join(", ", errorParts);
-                        // Only show metrics that are actually checked
-                        var metricParts = new List<string>();
-                        foreach (var v in kvp.Value){
-                            var metrics = new List<string>();
-                            if (checkPlaceholders > 0)
-                                metrics.Add($"{pL}:{v.Value.Placeholders}");
-                            if (checkNums)
-                                metrics.Add($"{numberErrorText}:{v.Value.Numbers}");
-                            if (checkPunctuation > 0)
-                                metrics.Add($"{punctuationErrorText}:{v.Value.Punctuation}");
-                            if (checkQuotes > 0)
-                                metrics.Add($"{quoteErrorText}:{v.Value.Quotes}");
-                            metricParts.Add($"{v.Key}: {string.Join(" ", metrics)}");
-                        }
-                        string detailText = string.Join(" | ", metricParts);
-                        rowsToAdd.Add(() => MainDGVAddRowHelper(lineNum, AnalysisErrorType.PlaceholderSymbolError, kvp.Key, detailText, dynamicErrorTitle));
-                    }
-                    // Comment check
-                    if (checkComments){
-                        var commentDifferences = TSComparer.GetCommentDifferences();
-                        if (commentDifferences.Count > 0){
-                            foreach (var kvp in commentDifferences){
-                                string details = string.Format(commentDetailFormat, string.Join(", ", kvp.Value.Keys));
-                                rowsToAdd.Add(() => MainDGVAddRowHelper(kvp.Key, AnalysisErrorType.CommentMismatch, string.Format(software_lang.TSReadLangs("ZafuseMain", "zm_e_row"), kvp.Key), details, commentMismatchText));
-                            }
-                        }
-                    }
-                    // Line count difference
-                    foreach (var kvp in TSComparer.GetLineCountDifferences()){
-                        string details = string.Format(lineCountDetailFormat, kvp.Value);
-                        rowsToAdd.Add(() => MainDGVAddRowHelper(-1, AnalysisErrorType.LineCountDifference, kvp.Key, details, lineCountDiffText));
-                    }
-                    // Batch update UI - single Invoke for all rows
-                    if (rowsToAdd.Count > 0){
-                        this.Invoke(new Action(() => {
-                            foreach (var addRow in rowsToAdd){
-                                addRow();
-                            }
-                        }));
-                    }
-                }catch (Exception ex){
-                    this.Invoke(new Action(() => {
-                        TS_MessageBoxEngine.TS_MessageBox(this, 3, string.Format(software_lang.TSReadLangs("ZafuseMain", "zm_e_error"), "\n\n", ex.Message));
-                    }));
+                    foreach (var row in rows) MainDGVAddRowHelper(row.Line, row.Type, row.Key, row.Details, row.Title);
+                    if (rows.Count == 0)
+                        MainDGVAddRowHelper(-1, AnalysisErrorType.None, T("zm_e_info"), T("zm_e_no_issue_detected"), T("zm_e_no_issue"));
+                    _completedAnalysisPath = path;
+                    BtnGenReport.Enabled = true;
                 }finally{
-                    this.Invoke(new Action(() => {
-                        MainDGV.ResumeLayout();
-                        MainDGV.ClearSelection();
-                    }));
+                    MainDGV.ResumeLayout();
+                }
+            }catch (Exception ex){
+                if (!IsDisposed && !Disposing && version == _analysisVersion){
+                    MainDGV.Rows.Clear();
+                    var reader = language ?? new TSGetLangs(languagePath);
+                    string detail = !(ex is AnalysisInputException input) ? ex.Message :
+                        FormatAnalyzerText(ReadAnalyzerTemplate(reader, input.MessageId), input.Argument);
+                    MainDGVAddRowHelper(-1, AnalysisErrorType.InvalidInput, path ?? "",detail,
+                        ReadAnalyzerTemplate(reader,AnalysisMessage.AnalysisFailed));
                 }
             }finally{
-                this.Invoke(new Action(() => {
-                    MainDGV.ResumeLayout();
-                    if (MainDGV.Rows.Count == 0 && !string.IsNullOrEmpty(selectedProccessPath)){
-                        MainDGVAddRowHelper(-1, AnalysisErrorType.None, software_lang.TSReadLangs("ZafuseMain", "zm_e_info"), software_lang.TSReadLangs("ZafuseMain", "zm_e_no_issue_detected"), software_lang.TSReadLangs("ZafuseMain", "zm_e_no_issue"));
-                    }
-                    MainDGV.ClearSelection();
-                }));
-                this.Text = oldTitle;
+                if (!IsDisposed && !Disposing){
+                    if (oldTitle != null) this.Text = oldTitle;
+                    if (version == _analysisVersion) MainDGV.ClearSelection();
+                }
                 _renderSemaphore.Release();
             }
+        }
+
+        private static List<AnalysisRow> AnalyzeFolder(string path, bool placeholders, bool punctuation, bool quotes, bool numbers,
+            bool comments, Dictionary<string, string> labels, Dictionary<AnalysisMessage,string> templates){
+            var comparer = new TS_Comparer();
+            comparer.LoadFolder(path);
+            var rows = new List<AnalysisRow>();
+            string L(string key) => labels[key];
+            string M(AnalysisMessage key,object argument = null) => FormatAnalyzerText(templates[key],argument);
+            string Detail(IniIssue issue,string separator){
+                string text = M(issue.MessageId,issue.Argument);
+                return string.IsNullOrEmpty(issue.File) ? text : issue.File + separator + text;
+            }
+            foreach (var issue in comparer.GetIssues()){
+                var type = issue.Kind == "Duplicate" ? AnalysisErrorType.DuplicateKey : AnalysisErrorType.InvalidInput;
+                string title;
+                switch (issue.Kind){
+                    case "Duplicate": title = L("zm_e_repeat_key"); break;
+                    case "Empty": title = M(AnalysisMessage.EmptyValue); break;
+                    case "Syntax": title = M(AnalysisMessage.SyntaxError); break;
+                    default: title = M(AnalysisMessage.FileIncomplete); break;
+                }
+                string detail = Detail(issue,": ");
+                rows.Add(new AnalysisRow(issue.Line, type, issue.Key, detail, title));
+            }
+            if (!comparer.CanCompare) return rows;
+            var lineMap = comparer.GetKeyLineNumbers();
+            int FirstLine(string key) => lineMap.TryGetValue(key, out var lines) ? lines.Values.First() : -1;
+            string KeyLines(string key) => lineMap.TryGetValue(key, out var lines)
+                ? " | " + string.Join(", ", lines.Select(v => v.Key + ":" + v.Value)) : "";
+            foreach (var kv in comparer.GetMissingKeys())
+                rows.Add(new AnalysisRow(FirstLine(kv.Key), AnalysisErrorType.MissingKey, kv.Key,
+                    string.Format(L("zm_e_target_file_null"), string.Join(", ", kv.Value)) + KeyLines(kv.Key), L("zm_e_missing_key")));
+            foreach (var kv in comparer.GetSectionMismatches())
+                rows.Add(new AnalysisRow(-1, AnalysisErrorType.SectionMismatch, kv.Key,
+                    string.Join(" | ",kv.Value.Select(v => v.Key + ": " + string.Join(", ",
+                        v.Value.Select(section => section.Length == 0 ? M(AnalysisMessage.GlobalSection) : "[" + section + "]")))),
+                    L("zm_e_different_section")));
+            foreach (var kv in comparer.GetPlaceholderMismatches(placeholders, punctuation, quotes, numbers)){
+                var cs = kv.Value.Values;
+                var first = cs.First();
+                bool p = placeholders && cs.Any(v => v.PlaceholderSignature != first.PlaceholderSignature || v.FormatIssue != null);
+                bool n = numbers && HasNumberMismatch(cs);
+                bool uncertain = numbers && !n && HasNumberAmbiguity(cs);
+                bool s = punctuation && cs.Any(v => v.PunctuationSignature != first.PunctuationSignature);
+                bool q = quotes && cs.Any(v => v.QuoteIssue != null);
+                var titles = new List<string>();
+                if (p) titles.Add(L("zm_e_placeholder"));
+                if (n) titles.Add(L("zm_e_number"));
+                if (uncertain) titles.Add(M(AnalysisMessage.NumberAmbiguous));
+                if (s) titles.Add(L("zm_e_punctuation"));
+                if (q) titles.Add(L("zm_e_quote"));
+                if (titles.Count == 0) continue;
+                var detail = new List<string>();
+                foreach (var pair in kv.Value){
+                    var m = pair.Value;
+                    var metrics = new List<string>();
+                    string Tokens(string value) => string.IsNullOrEmpty(value) ? "∅" : value;
+                    if (p){
+                        metrics.Add(L("zm_ep_placeholder") + ": " + Tokens(m.PlaceholderSignature));
+                        if (m.FormatIssue != null) metrics.Add(M(m.FormatIssue.Value));
+                    }
+                    if (n || uncertain) metrics.Add(L("zm_e_number") + ": " + Tokens(m.NumberSignature));
+                    if (s) metrics.Add(L("zm_e_punctuation") + ": " + Tokens(m.PunctuationSignature));
+                    if (q) metrics.Add(L("zm_e_quote") + ": " + (m.QuoteIssue.HasValue ? M(m.QuoteIssue.Value,m.QuoteToken) : "✓"));
+                    string location = lineMap.TryGetValue(kv.Key, out var lines) && lines.TryGetValue(pair.Key, out int line)
+                        ? pair.Key + ":" + line : pair.Key;
+                    detail.Add(location + " [" + string.Join("; ", metrics) + "]");
+                }
+                rows.Add(new AnalysisRow(FirstLine(kv.Key), AnalysisErrorType.PlaceholderSymbolError, kv.Key,
+                    string.Join(" | ", detail), string.Join(", ", titles)));
+            }
+            if (comments){
+                foreach (var issue in comparer.GetCommentIssues())
+                    rows.Add(new AnalysisRow(issue.Line, AnalysisErrorType.CommentMismatch, issue.Key ?? M(AnalysisMessage.EndOfFile),
+                        Detail(issue," | "), L("zm_e_different_comment")));
+            }
+            var lineCounts = comparer.GetLineCountDifferences();
+            string reference = comparer.LineCountReference.HasValue ?
+                M(AnalysisMessage.MostCommonCount,comparer.LineCountReference.Value) : M(AnalysisMessage.NoConsensus);
+            foreach (var kv in lineCounts)
+                rows.Add(new AnalysisRow(-1,AnalysisErrorType.LineCountDifference,kv.Key,
+                    string.Format(L("zm_e_row_total"),kv.Value) + " (" + reference + ")",L("zm_e_different_row_count")));
+            return rows;
         }
         // CELL FORMATTINGS
         // ======================================================================================================
@@ -762,6 +781,9 @@ namespace Zafuse{
                     case AnalysisErrorType.CommentMismatch:
                         e.CellStyle.ForeColor = TS_ThemeEngine.ColorMode(theme, "AccentOrange");
                         break;
+                    case AnalysisErrorType.InvalidInput:
+                        e.CellStyle.ForeColor = TS_ThemeEngine.ColorMode(theme, "AccentRed");
+                        break;
                     case AnalysisErrorType.LineCountDifference:
                         e.CellStyle.ForeColor = TS_ThemeEngine.ColorMode(theme, "TSBT_AccentColor");
                         break;
@@ -773,42 +795,36 @@ namespace Zafuse{
         }
         // GENERATE REPORT (ASYNC VERSION)
         // ======================================================================================================
-        readonly List<string> AnalysisGenRepList = new List<string>();
         private async void BtnGenReport_Click(object sender, EventArgs e){
-            TSGetLangs software_lang = new TSGetLangs(lang_path);
-            if (string.IsNullOrEmpty(selectedProccessPath)){
+            if (_exportInProgress) return;
+            var software_lang = new TSGetLangs(lang_path);
+            string path = _completedAnalysisPath;
+            if (string.IsNullOrEmpty(path)){
                 TS_MessageBoxEngine.TS_MessageBox(this, 2, software_lang.TSReadLangs("ZafuseGenReport", "zgr_pending_select_msg"));
                 return;
             }
+            _exportInProgress = true;
             try{
-                AnalysisGenRepList.Clear();
-                // HEADER
-                AnalysisGenRepList.Add(string.Format(software_lang.TSReadLangs("ZafuseGenReport", "zgr_report_title"), Application.ProductName));
-                AnalysisGenRepList.Add(string.Format(software_lang.TSReadLangs("ZafuseGenReport", "zgr_analysis_path"), selectedProccessPath));
-                AnalysisGenRepList.Add(Environment.NewLine + new string('-', 100));
-                // MAIN - BACKGROUND TASK
-                var reportLines = await Task.Run(() => {
-                    var current_lines = new List<string>();
-                    for (int i = 0; i < MainDGV.Rows.Count; i++){
-                        int lineLength = (i == MainDGV.Rows.Count - 1) ? 100 : 25;
-                        current_lines.Add(Environment.NewLine +
-                            MainDGV.Columns[0].HeaderText + ": " + MainDGV.Rows[i].Cells[0].Value.ToString() + Environment.NewLine +
-                            MainDGV.Columns[1].HeaderText + ": " + MainDGV.Rows[i].Cells[1].Value.ToString() + Environment.NewLine +
-                            MainDGV.Columns[2].HeaderText + ": " + MainDGV.Rows[i].Cells[2].Value.ToString() + Environment.NewLine +
-                            MainDGV.Columns[3].HeaderText + ": " + MainDGV.Rows[i].Cells[3].Value.ToString() + Environment.NewLine + Environment.NewLine +
-                            new string('-', lineLength)
-                        );
-                    }
-                    return current_lines;
-                });
-                AnalysisGenRepList.AddRange(reportLines);
+                // Snapshot the completed analysis on the UI thread before opening the save dialog.
+                var report = new List<string>{
+                    string.Format(software_lang.TSReadLangs("ZafuseGenReport", "zgr_report_title"), Application.ProductName),
+                    string.Format(software_lang.TSReadLangs("ZafuseGenReport", "zgr_analysis_path"), path),
+                    Environment.NewLine + new string('-', 100)
+                };
+                for (int i = 0; i < MainDGV.Rows.Count; i++){
+                    var row = MainDGV.Rows[i];
+                    if (row.IsNewRow) continue;
+                    var fields = Enumerable.Range(0,4).Select(c => MainDGV.Columns[c].HeaderText + ": " + Convert.ToString(row.Cells[c].Value));
+                    report.Add(Environment.NewLine + string.Join(Environment.NewLine, fields) + Environment.NewLine +
+                        Environment.NewLine + new string('-', i == MainDGV.Rows.Count - 1 ? 100 : 25));
+                }
                 // FOOTER
-                AnalysisGenRepList.Add(Environment.NewLine + Application.ProductName + " " + software_lang.TSReadLangs("ZafuseGenReport", "zgr_version") + " " + TS_VersionEngine.TS_SoftwareVersion(1));
-                AnalysisGenRepList.Add(TS_SoftwareCopyrightDate.ts_scd_preloader);
-                AnalysisGenRepList.Add(software_lang.TSReadLangs("ZafuseGenReport", "zgr_process_time") + " " + DateTime.Now.ToString("dd.MM.yyyy - HH:mm:ss"));
-                AnalysisGenRepList.Add(software_lang.TSReadLangs("ZafuseGenReport", "zgr_website") + " " + TS_LinkSystem.website_link);
-                AnalysisGenRepList.Add(software_lang.TSReadLangs("ZafuseGenReport", "zgr_github") + " " + TS_LinkSystem.github_link);
-                AnalysisGenRepList.Add(software_lang.TSReadLangs("ZafuseGenReport", "zgr_donate") + " " + TS_LinkSystem.ts_donate);
+                report.Add(Environment.NewLine + Application.ProductName + " " + software_lang.TSReadLangs("ZafuseGenReport", "zgr_version") + " " + TS_VersionEngine.TS_SoftwareVersion(1));
+                report.Add(TS_SoftwareCopyrightDate.ts_scd_preloader);
+                report.Add(software_lang.TSReadLangs("ZafuseGenReport", "zgr_process_time") + " " + DateTime.Now.ToString("dd.MM.yyyy - HH:mm:ss"));
+                report.Add(software_lang.TSReadLangs("ZafuseGenReport", "zgr_website") + " " + TS_LinkSystem.website_link);
+                report.Add(software_lang.TSReadLangs("ZafuseGenReport", "zgr_github") + " " + TS_LinkSystem.github_link);
+                report.Add(software_lang.TSReadLangs("ZafuseGenReport", "zgr_donate") + " " + TS_LinkSystem.ts_donate);
                 // SAVE DIALOG
                 using (SaveFileDialog saveDlg = new SaveFileDialog{
                     InitialDirectory = Environment.GetFolderPath(Environment.SpecialFolder.Desktop),
@@ -817,14 +833,14 @@ namespace Zafuse{
                     FileName = string.Format(software_lang.TSReadLangs("ZafuseGenReport", "zgr_export_name"), Application.ProductName, DateTime.Now.ToString("dd.MM.yyyy - HH.mm.ss")),
                     Filter = software_lang.TSReadLangs("ZafuseGenReport", "zgr_save_txt") + " (*.txt)|*.txt"
                 }){
-                    if (saveDlg.ShowDialog() == DialogResult.OK){
+                    if (saveDlg.ShowDialog(this) == DialogResult.OK){
                         using (var fs = new FileStream(saveDlg.FileName, FileMode.Create, FileAccess.Write, FileShare.None, 4096, useAsync: true))
                         using (var sw = new StreamWriter(fs, Encoding.UTF8)){
-                            for (int i = 0; i < AnalysisGenRepList.Count; i++){
-                                if (i == AnalysisGenRepList.Count - 1)
-                                    await sw.WriteAsync(AnalysisGenRepList[i]);
+                            for (int i = 0; i < report.Count; i++){
+                                if (i == report.Count - 1)
+                                    await sw.WriteAsync(report[i]);
                                 else
-                                    await sw.WriteLineAsync(AnalysisGenRepList[i]);
+                                    await sw.WriteLineAsync(report[i]);
                             }
                         }
                         var response_success = TS_MessageBoxEngine.TS_MessageBox(this, 5, string.Format(software_lang.TSReadLangs("ZafuseGenReport", "zgr_save_success") + Environment.NewLine + Environment.NewLine + software_lang.TSReadLangs("ZafuseGenReport", "zgr_save_info_open"), Application.ProductName, saveDlg.FileName));
@@ -838,6 +854,8 @@ namespace Zafuse{
                 }
             }catch (Exception ex){
                 TS_MessageBoxEngine.TS_MessageBox(this, 3, string.Format(software_lang.TSReadLangs("ZafuseGenReport", "zgr_save_failed"), "\n\n", ex.Message));
+            }finally{
+                _exportInProgress = false;
             }
         }
         // THEME SETTINGS

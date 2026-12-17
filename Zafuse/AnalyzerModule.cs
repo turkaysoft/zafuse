@@ -1,303 +1,653 @@
-﻿using System;
+using System;
+using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Text;
-using System.Collections.Generic;
 using System.Text.RegularExpressions;
-using System.Globalization;
 
 namespace Zafuse{
     internal class AnalyzerModule{
-        public struct ContentCounts{
-            public int Placeholders; // Count of placeholder tokens like {0}, %s
-            public int Punctuation;  // Count of punctuation characters
-            public int Quotes;       // Count of single or double quotes
-            public int Numbers;      // Count of numeric sequences
-            public string PlaceholderSignature;
-            public string NumberSignature;
-            // Override Equals to compare ContentCounts by value
-            public override bool Equals(object obj) => obj is ContentCounts other &&
-                Placeholders == other.Placeholders && Punctuation == other.Punctuation && Quotes == other.Quotes && Numbers == other.Numbers &&
-                string.Equals(PlaceholderSignature, other.PlaceholderSignature, StringComparison.Ordinal) &&
-                string.Equals(NumberSignature, other.NumberSignature, StringComparison.Ordinal);
-            // Override GetHashCode to match Equals
+        private static readonly StringComparer Names = StringComparer.OrdinalIgnoreCase;
+
+        // Keep the section and key boundary unambiguous, even if either contains a dot or backslash.
+        private static string Part(string text) => text.Replace(@"\", @"\\").Replace(".", @"\.");
+        private static string Identity(string section, string key) => Part(section) + "." + Part(key);
+
+        public enum AnalysisMessage{
+            AnalysisFailed, EmptyValue, SyntaxError, FileIncomplete, NumberAmbiguous, InvalidSection,
+            ExpectedAssignment, EmptyKey, FirstDefinition, InvalidEncoding, NullEncoding, FolderMissing,
+            NoEntries, FileReadError, TwoFiles, EmptySomewhere, GlobalSection, EndOfFile, NoConsensus,
+            MostCommonCount, CommentVariants, CommentCommon, BadPlaceholder, UnescapedBrace, MixedPrintf,
+            UnexpectedQuote, UnclosedQuote
+        }
+
+        public sealed class AnalysisInputException : IOException{
+            public AnalysisMessage MessageId { get; }
+            public object Argument { get; }
+            public AnalysisInputException(AnalysisMessage messageId,object argument = null) : base(messageId.ToString()){
+                MessageId = messageId; Argument = argument;
+            }
+        }
+
+        public struct ContentCounts : IEquatable<ContentCounts>{
+            public int Placeholders, Punctuation, Quotes, Numbers;
+            public string PlaceholderSignature, NumberSignature, PunctuationSignature;
+            public AnalysisMessage? FormatIssue, QuoteIssue;
+            public char QuoteToken;
+            public bool Equals(ContentCounts other) =>
+                Placeholders == other.Placeholders && Punctuation == other.Punctuation &&
+                Quotes == other.Quotes && Numbers == other.Numbers &&
+                PlaceholderSignature == other.PlaceholderSignature && NumberSignature == other.NumberSignature &&
+                PunctuationSignature == other.PunctuationSignature && FormatIssue == other.FormatIssue && QuoteIssue == other.QuoteIssue && QuoteToken == other.QuoteToken;
+            public override bool Equals(object obj) => obj is ContentCounts other && Equals(other);
             public override int GetHashCode(){
                 unchecked{
                     int hash = 17;
-                    hash = hash * 23 + Placeholders.GetHashCode();
-                    hash = hash * 23 + Punctuation.GetHashCode();
-                    hash = hash * 23 + Quotes.GetHashCode();
-                    hash = hash * 23 + Numbers.GetHashCode();
-                    hash = hash * 23 + (PlaceholderSignature ?? string.Empty).GetHashCode();
-                    hash = hash * 23 + (NumberSignature ?? string.Empty).GetHashCode();
-                    return hash;
+                    foreach (int count in new[]{ Placeholders, Punctuation, Quotes, Numbers }) hash = hash * 31 + count;
+                    foreach (var text in new[]{ PlaceholderSignature, NumberSignature, PunctuationSignature })
+                        hash = hash * 31 + (text == null ? 0 : StringComparer.Ordinal.GetHashCode(text));
+                    return ((hash * 31 + FormatIssue.GetHashCode()) * 31 + QuoteIssue.GetHashCode()) * 31 + QuoteToken.GetHashCode();
                 }
             }
         }
+
+        private static bool IsEmptyValue(string value) => value.Length == 0 || value == "\"\"" || value == "''";
+
         public class IniEntry{
             public string Section { get; set; }
             public string Key { get; set; }
             public string Value { get; set; }
             public int Line { get; set; }
-            public string FullKey => $"{Section}.{Key}";
+            public string FullKey => Identity(Section, Key);
         }
+
+        public class IniIssue{
+            public string File { get; }
+            public int Line { get; }
+            public string Key { get; }
+            public string Kind { get; }
+            public AnalysisMessage MessageId { get; }
+            public object Argument { get; }
+            public IniIssue(string file, int line, string key, string kind, AnalysisMessage messageId,object argument = null){
+                File = file; Line = line; Key = key; Kind = kind; MessageId = messageId; Argument = argument;
+            }
+        }
+
+        private class CommentBlock{
+            public int Line { get; set; }
+            public List<string> Text { get; } = new List<string>();
+        }
+
         public class TS_FileParser{
-            public string Files { get; private set; } // File name without extension
-            public Dictionary<string, string> KeySectionMap { get; private set; } = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            public Dictionary<string, string> KeyValueMap { get; private set; } = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            public Dictionary<string, int> KeyLineMap { get; private set; } = new Dictionary<string, int>();
-            public Dictionary<int, string> Comments { get; private set; } = new Dictionary<int, string>();
-            public HashSet<string> DuplicateKeys { get; private set; } = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            public List<IniEntry> Entries { get; private set; } = new List<IniEntry>();
+            public string Files { get; }
+            public Dictionary<string, IniEntry> ByIdentity { get; } = new Dictionary<string, IniEntry>(Names);
+            public HashSet<string> DuplicateKeys { get; } = new HashSet<string>(Names);
+            public List<IniEntry> Entries { get; } = new List<IniEntry>();
+            public List<IniIssue> Issues { get; } = new List<IniIssue>();
             public int TotalLineCount { get; private set; }
+            internal Dictionary<string, List<string>> CommentText { get; } = new Dictionary<string, List<string>>(Names);
+            internal Dictionary<string, int> CommentLine { get; } = new Dictionary<string, int>(Names);
+
             public TS_FileParser(string filePath){
                 Files = Path.GetFileNameWithoutExtension(filePath);
-                ParseFile(filePath);
-            }
-            private void ParseFile(string filePath){
-                if (!File.Exists(filePath)) return;
-                 string[] allLines = File.ReadAllLines(filePath, Encoding.UTF8);
-                 TotalLineCount = allLines.Length;
-                 string currentSection = "Main";
-                 HashSet<string> fullKeysInFile = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                for (int i = 0; i < allLines.Length; i++){
-                    string line = allLines[i].Trim();
-                    if (string.IsNullOrWhiteSpace(line)) continue;
-                    // Track comment lines
-                    if (line.StartsWith(";")){
-                        Comments[i + 1] = line;
-                        continue;
-                    }
-                    // Track section headers [Section]
-                     if (line.StartsWith("[") && line.EndsWith("]")){
-                         string section = line.Substring(1, line.Length - 2).Trim();
-                         if (section.Length > 0) currentSection = section;
-                         continue;
-                    }
-                    // Track key=value lines
-                     if (line.Contains("=")){
-                         int equalIdx = line.IndexOf('=');
-                         string key = line.Substring(0, equalIdx).Trim();
-                         string value = line.Substring(equalIdx + 1).Trim();
-                         if (key.Length == 0) continue;
-                         string fullKey = $"{currentSection}.{key}";
-                         if (fullKeysInFile.Contains(fullKey)){
-                             DuplicateKeys.Add(fullKey);
-                         }else{
-                             fullKeysInFile.Add(fullKey);
-                             Entries.Add(new IniEntry{ Section = currentSection, Key = key, Value = value, Line = i + 1 });
-                             KeySectionMap[fullKey] = currentSection;
-                            KeyValueMap[fullKey] = value;
-                            KeyLineMap[fullKey] = i + 1;
+                string text = Decode(File.ReadAllBytes(filePath));
+                using (var reader = new StringReader(text)){
+                    string section = "", raw;
+                    bool unusableSection = false;
+                    var pending = new CommentBlock();
+                    while ((raw = reader.ReadLine()) != null){
+                        int lineNumber = ++TotalLineCount;
+                        string line = raw.Trim();
+                        if (line.Length == 0) continue;
+                        if (line[0] == ';' || line[0] == '#'){
+                            if (pending.Text.Count == 0) pending.Line = lineNumber;
+                            pending.Text.Add(line);
+                            continue;
                         }
+                        if (line[0] == '['){
+                            int close = line.IndexOf(']');
+                            string name = close > 0 ? line.Substring(1, close - 1).Trim() : "";
+                            string tail = close > 0 ? line.Substring(close + 1).TrimStart() : "";
+                            unusableSection = name.Length == 0 || name.IndexOf('[') >= 0 ||
+                                (tail.Length > 0 && tail[0] != ';' && tail[0] != '#');
+                            if (unusableSection) AddIssue(lineNumber, line, "Syntax", AnalysisMessage.InvalidSection);
+                            else{
+                                section = name;
+                                AttachComment("S:" + section, pending);
+                            }
+                            continue;
+                        }
+                        int equal = line.IndexOf('=');
+                        if (equal <= 0){
+                            AddIssue(lineNumber, line, "Syntax", AnalysisMessage.ExpectedAssignment);
+                            continue;
+                        }
+                        if (unusableSection) continue;
+                        var entry = new IniEntry{ Section = section, Key = line.Substring(0, equal).Trim(),
+                            Value = line.Substring(equal + 1).Trim(), Line = lineNumber };
+                        if (entry.Key.Length == 0) { AddIssue(lineNumber, line, "Syntax", AnalysisMessage.EmptyKey); continue; }
+                        string id = entry.FullKey;
+                        if (ByIdentity.TryGetValue(id, out var first)){
+                            DuplicateKeys.Add(id);
+                            AddIssue(lineNumber, id, "Duplicate", AnalysisMessage.FirstDefinition, first.Line);
+                        }else{
+                            Entries.Add(entry);
+                            ByIdentity.Add(id, entry);
+
+                        }
+                        AttachComment("K:" + id, pending);
                     }
+                    AttachComment("EOF", pending);
                 }
             }
+
+            private void AddIssue(int line, string key, string kind, AnalysisMessage messageId,object argument = null) =>
+                Issues.Add(new IniIssue(Files, line, key, kind, messageId, argument));
+
+            private void AttachComment(string anchor, CommentBlock pending){
+                if (pending.Text.Count == 0) return;
+                if (!CommentText.TryGetValue(anchor, out var existing)){
+                    CommentText.Add(anchor, existing = new List<string>());
+                    CommentLine.Add(anchor, pending.Line);
+                }
+                existing.AddRange(pending.Text);
+                pending.Text.Clear();
+            }
+
+            private static string Decode(byte[] bytes){
+                Encoding encoding = new UTF8Encoding(false, true);
+                int offset = 0;
+                if (bytes.Length >= 4 && bytes[0] == 255 && bytes[1] == 254 && bytes[2] == 0 && bytes[3] == 0)
+                    { encoding = new UTF32Encoding(false, false, true); offset = 4; }
+                else if (bytes.Length >= 4 && bytes[0] == 0 && bytes[1] == 0 && bytes[2] == 254 && bytes[3] == 255)
+                    { encoding = new UTF32Encoding(true, false, true); offset = 4; }
+                else if (bytes.Length >= 3 && bytes[0] == 239 && bytes[1] == 187 && bytes[2] == 191) offset = 3;
+                else if (bytes.Length >= 2 && bytes[0] == 255 && bytes[1] == 254)
+                    { encoding = new UnicodeEncoding(false, false, true); offset = 2; }
+                else if (bytes.Length >= 2 && bytes[0] == 254 && bytes[1] == 255)
+                    { encoding = new UnicodeEncoding(true, false, true); offset = 2; }
+                string text = encoding.GetString(bytes, offset, bytes.Length - offset);
+                if (text.IndexOf('\0') >= 0) throw new AnalysisInputException(AnalysisMessage.NullEncoding);
+                return text;
+            }
         }
+
         public class TS_Comparer{
-            public List<TS_FileParser> Parsers { get; private set; } // List of loaded file parsers
-            public Dictionary<string, HashSet<string>> KeyPresenceMap { get; private set; } // Key - Files that contain it
-            public Dictionary<string, Dictionary<string, string>> SectionMismatchMap { get; private set; } // Key - File - Section
-            public TS_Comparer(){
-                Parsers = new List<TS_FileParser>();
-                KeyPresenceMap = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
-                SectionMismatchMap = new Dictionary<string, Dictionary<string, string>>(StringComparer.OrdinalIgnoreCase);
-            }
-            // Load all .ini files from folder and build comparison maps
+            public List<TS_FileParser> Parsers { get; } = new List<TS_FileParser>();
+            public List<IniIssue> FileIssues { get; } = new List<IniIssue>();
+            public bool CanCompare => Parsers.Count >= 2;
+            public string ReferenceFile => Reference?.Files;
+            public int? LineCountReference { get; private set; }
+            private TS_FileParser Reference => Parsers.FirstOrDefault();
+            private readonly Dictionary<string, List<string>> presence = new Dictionary<string, List<string>>(Names);
+
             public void LoadFolder(string folderPath){
-                Parsers.Clear(); KeyPresenceMap.Clear(); SectionMismatchMap.Clear();
-                if (!Directory.Exists(folderPath)) return;
-                foreach (string file in Directory.GetFiles(folderPath, "*.ini")){
-                    TS_FileParser parser = new TS_FileParser(file);
-                    Parsers.Add(parser);
-                    foreach (var group in parser.Entries.GroupBy(e => e.Key, StringComparer.OrdinalIgnoreCase)){
-                        string key = group.Key;
-                        if (!KeyPresenceMap.ContainsKey(key)) KeyPresenceMap[key] = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                        KeyPresenceMap[key].Add(parser.Files);
-                        if (!SectionMismatchMap.ContainsKey(key)) SectionMismatchMap[key] = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-                        string sections = string.Join(" | ", group.Select(e => e.Section).Distinct(StringComparer.OrdinalIgnoreCase));
-                        SectionMismatchMap[key][parser.Files] = sections;
+                Parsers.Clear(); FileIssues.Clear(); presence.Clear(); LineCountReference = null;
+                if (string.IsNullOrWhiteSpace(folderPath) || !Directory.Exists(folderPath))
+                    throw new AnalysisInputException(AnalysisMessage.FolderMissing, folderPath);
+                foreach (string path in Directory.EnumerateFiles(folderPath, "*.ini")
+                    .Where(p => Names.Equals(Path.GetExtension(p), ".ini"))
+                    .OrderBy(p => p, Names).ThenBy(p => p, StringComparer.Ordinal)){
+                    var file = Path.GetFileNameWithoutExtension(path);
+                    try{
+                        var parser = new TS_FileParser(path);
+                        if (parser.Entries.Count == 0){
+                            FileIssues.AddRange(parser.Issues);
+                            FileIssues.Add(new IniIssue(file, -1, file, "File", AnalysisMessage.NoEntries));
+                            continue;
+                        }
+                        Parsers.Add(parser);
+                        foreach (var entry in parser.Entries){
+                            if (!presence.TryGetValue(entry.FullKey, out var files))
+                                presence.Add(entry.FullKey, files = new List<string>());
+                            files.Add(file);
+                        }
+                    }catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException ||
+                        ex is DecoderFallbackException || ex is InvalidDataException){
+                        var input = ex as AnalysisInputException;
+                        var message = input?.MessageId ?? (ex is DecoderFallbackException ? AnalysisMessage.InvalidEncoding : AnalysisMessage.FileReadError);
+                        FileIssues.Add(new IniIssue(file, -1, file, "File", message,
+                            message == AnalysisMessage.FileReadError ? ex.Message : input?.Argument));
                     }
                 }
+                if (!CanCompare)
+                    FileIssues.Add(new IniIssue("", -1, folderPath, "File", AnalysisMessage.TwoFiles));
             }
-            // Compare placeholders, punctuation, quotes, and numbers across all files
-            // Returns only keys with mismatches
-            public Dictionary<string, Dictionary<string, ContentCounts>> GetPlaceholderMismatches(bool chkPlc, bool chkPnc, bool chkQt, bool chkNum){
-                if (!chkPlc && !chkPnc && !chkQt && !chkNum)
-                    return new Dictionary<string, Dictionary<string, ContentCounts>>();
-                var result = new Dictionary<string, Dictionary<string, ContentCounts>>();
-                var allKeys = Parsers.SelectMany(p => p.Entries.Select(e => e.Key)).Distinct(StringComparer.OrdinalIgnoreCase);
-                foreach (string key in allKeys){
-                    var counts = new Dictionary<string, ContentCounts>();
-                    foreach (var parser in Parsers){
-                         IniEntry entry = parser.Entries.FirstOrDefault(e => string.Equals(e.Key, key, StringComparison.OrdinalIgnoreCase));
-                         if (entry != null){
-                             counts[parser.Files] = GetContentCounts(entry.Value, chkPlc, chkPnc, chkQt, chkNum);
-                        }
-                    }
-                    if (counts.Values.Distinct().Count() > 1){
-                        result[key] = counts;
+
+            public IEnumerable<IniIssue> GetIssues(){
+                foreach (var issue in FileIssues) yield return issue;
+                foreach (var parser in Parsers)
+                    foreach (var issue in parser.Issues) yield return issue;
+                if (!CanCompare) yield break;
+                // Empty values are legal INI. Report only a blank where another file gives the same key a value.
+                var populated = new HashSet<string>(Parsers.SelectMany(p => p.Entries)
+                    .Where(e => !IsEmptyValue(e.Value)).Select(e => e.FullKey),Names);
+                foreach (var parser in Parsers)
+                    foreach (var entry in parser.Entries)
+                        if (IsEmptyValue(entry.Value) && populated.Contains(entry.FullKey))
+                            yield return new IniIssue(parser.Files,entry.Line,entry.FullKey,"Empty",AnalysisMessage.EmptySomewhere);
+            }
+
+            public Dictionary<string, List<string>> GetMissingKeys(){
+                var result = new Dictionary<string, List<string>>(Names);
+                if (!CanCompare) return result;
+                foreach (var pair in presence){
+                    if (pair.Value.Count == Parsers.Count) continue;
+                    var present = new HashSet<string>(pair.Value, Names);
+                    result.Add(pair.Key, Parsers.Select(p => p.Files).Where(file => !present.Contains(file)).ToList());
+                }
+                return result;
+            }
+
+            public Dictionary<string, List<string>> GetDuplicateKeys() =>
+                Parsers.Where(p => p.DuplicateKeys.Count > 0).ToDictionary(p => p.Files, p => p.DuplicateKeys.ToList(), Names);
+
+            public Dictionary<string, Dictionary<string, int>> GetKeyLineNumbers(){
+                var result = new Dictionary<string, Dictionary<string, int>>(Names);
+                foreach (var parser in Parsers.OrderBy(p => p == Reference ? 0 : 1)){
+                    foreach (var entry in parser.Entries){
+                        if (!result.TryGetValue(entry.FullKey, out var lines))
+                            result.Add(entry.FullKey, lines = new Dictionary<string, int>(Names));
+                        lines.Add(parser.Files, entry.Line);
                     }
                 }
                 return result;
             }
-            // Regex for detecting placeholders {0}, {name}, etc.
-            private static readonly Regex PlaceholderCurly = new Regex(@"\{[^{}]+\}", RegexOptions.Compiled);
-            // Regex for detecting printf-style placeholders %s, %d, %1$d, etc.
-            private static readonly Regex PlaceholderPercent = new Regex(@"%(\d+\$)?[-+0#]*\d*(\.\d+)?(?:hh|h|ll|l|L|z|j|t)?[diouxXeEfFgGaAcspn]|%%", RegexOptions.Compiled);
-            // Regex for detecting escaped quotes
-            
-            // Count placeholders, punctuation, quotes, and numbers in a string
-            // Placeholders are removed before counting numbers and punctuation
-            private ContentCounts GetContentCounts(string value, bool chkPlc, bool chkPnc, bool chkQt, bool chkNum){
-                ContentCounts c = new ContentCounts();
-                string temp = value;
-                var cM = PlaceholderCurly.Matches(value);   // curly placeholders
-                var pM = PlaceholderPercent.Matches(value); // percent placeholders
-                if (chkPlc){
-                     c.Placeholders = cM.Count + pM.Count;
-                    // Translators may reorder arguments (for example {1} before {0}); compare the token set, not display order.
-                    c.PlaceholderSignature = string.Join("|", cM.Cast<Match>().Concat(pM.Cast<Match>()).Select(m => m.Value).OrderBy(x => x, StringComparer.Ordinal));
-                }
-                // Remove placeholders to avoid double-counting numbers inside them
-                foreach (Match m in cM) temp = temp.Replace(m.Value, " ");
-                foreach (Match m in pM) temp = temp.Replace(m.Value, " ");
-                if (chkPnc){
-                    c.Punctuation = GetProtectedPunctuation(value, cM.Cast<Match>().Concat(pM.Cast<Match>())).Length;
-                }
-                if (chkQt){
-                    // Use the raw value so an apostrophe directly before a placeholder (French "d'{2}") keeps its context
-                    c.Quotes = CountUnbalancedQuotes(value);
-                }
-                if (chkNum){
-                    MatchCollection numberMatches = Regex.Matches(temp, @"\b\d+(?:\.\d+)?\b");
-                    c.NumberSignature = string.Join("|", numberMatches.Cast<Match>().Select(m => m.Value));
-                    c.Numbers = numberMatches.Count;
-                }
-                return c;
-            }
-            private static int CountUnbalancedQuotes(string value){
-                int quoteCount = 0;
-                for (int i = 0; i < value.Length; i++){
-                    char current = value[i];
-                    if (current == '\'' || current == '\u2018' || current == '\u2019'){
-                        // Latin contractions and elisions: l'emplacement, n'ont, d'{2}, user's
-                        char prevChar = i > 0 ? value[i - 1] : '\0';
-                        char nextChar = i + 1 < value.Length ? value[i + 1] : '\0';
-                        bool apostrophe = IsLatinLetter(prevChar) && (IsLatinLetter(nextChar) || nextChar == '{' || nextChar == '%');
-                        if (apostrophe) continue;
+
+            public Dictionary<string, Dictionary<string, string[]>> GetSectionMismatches(){
+                var result = new Dictionary<string, Dictionary<string, string[]>>(Names);
+                if (!CanCompare) return result;
+                var locations = new Dictionary<string, Dictionary<string, HashSet<string>>>(Names);
+                foreach (var parser in Parsers){
+                    foreach (var group in parser.Entries.GroupBy(e => e.Key, Names)){
+                        if (!locations.TryGetValue(group.Key, out var files))
+                            locations.Add(group.Key, files = new Dictionary<string, HashSet<string>>(Names));
+                        files.Add(parser.Files, new HashSet<string>(group.Select(e => e.Section), Names));
                     }
-                    if (IsQuoteCharacter(current)) quoteCount++;
                 }
-                return quoteCount % 2;
-            }
-            private static bool IsLatinLetter(char value){
-                return (value >= 'A' && value <= 'Z') ||
-                    (value >= 'a' && value <= 'z') ||
-                    (value >= '\u00C0' && value <= '\u024F');
-            }
-            private static bool IsQuoteCharacter(char current){
-                return "\"\'\u00AB\u00BB\u2018\u2019\u201C\u201D\u201E\u201F\u3008\u3009\u300A\u300B\u300C\u300D\u300E\u300F\u301D\u301E\u301F".Contains(current);
-            }
-            private static string GetProtectedPunctuation(string value, IEnumerable<Match> placeholderMatches){
-                HashSet<int> punctuationIndexes = new HashSet<int>();
-                foreach (Match match in placeholderMatches){
-                    int before = match.Index - 1;
-                    while (before >= 0 && char.IsWhiteSpace(value[before])) before--;
-                    if (before >= 0 && IsStructuralPunctuation(value[before])) punctuationIndexes.Add(before);
-                    int after = match.Index + match.Length;
-                    while (after < value.Length && char.IsWhiteSpace(value[after])) after++;
-                    if (after < value.Length && IsStructuralPunctuation(value[after])) punctuationIndexes.Add(after);
+                foreach (var pair in locations){
+                    var files = pair.Value;
+                    var first = files.Values.First();
+                    if (files.Values.All(s => s.SetEquals(first))) continue;
+                    result.Add(pair.Key, files.ToDictionary(p => p.Key, p =>
+                        p.Value.OrderBy(s => s, Names).ToArray(), Names));
                 }
-                return new string(punctuationIndexes.OrderBy(i => i).Select(i => value[i]).ToArray());
+                return result;
             }
-            private static bool IsStructuralPunctuation(char value){
-                if ("{}()\u002D\u2010\u2011\u2012\u2013\u2014\u2212".Contains(value)) return false;
-                if ("'\"\u00AB\u00BB\u2018\u2019\u201C\u201D\u201E\u201F\u3008\u3009\u300A\u300B\u300C\u300D\u300E\u300F\u3010\u3011".Contains(value)) return false;
-                if (".,!?:;\u060C\u00A1\u00BF\u3001\u3002\uFF01\uFF0C\uFF1F\uFF1A\u0964\u0965\u061F\u061B".Contains(value)) return false;
-                UnicodeCategory category = CharUnicodeInfo.GetUnicodeCategory(value);
-                return category == UnicodeCategory.ConnectorPunctuation ||
-                    category == UnicodeCategory.DashPunctuation ||
-                    category == UnicodeCategory.OpenPunctuation ||
-                    category == UnicodeCategory.ClosePunctuation ||
-                    category == UnicodeCategory.InitialQuotePunctuation ||
-                    category == UnicodeCategory.FinalQuotePunctuation ||
-                    category == UnicodeCategory.OtherPunctuation;
+
+            public Dictionary<string, Dictionary<string, ContentCounts>> GetPlaceholderMismatches(bool chkPlc, bool chkPnc, bool chkQt, bool chkNum){
+                var result = new Dictionary<string, Dictionary<string, ContentCounts>>(Names);
+                if (!chkPlc && !chkPnc && !chkQt && !chkNum) return result;
+                var values = new Dictionary<string, Dictionary<string, ContentCounts>>(Names);
+                foreach (var parser in Parsers){
+
+                    foreach (var entry in parser.Entries){
+                        if (!values.TryGetValue(entry.FullKey, out var counts))
+                            values.Add(entry.FullKey, counts = new Dictionary<string, ContentCounts>(Names));
+                        counts.Add(parser.Files, GetContentCounts(entry.Value, chkPlc, chkPnc, chkQt, chkNum));
+                    }
+                }
+                foreach (var pair in values){
+                    var counts = pair.Value.Values;
+                    var first = counts.First();
+                    if (HasNumberMismatch(counts) || HasNumberAmbiguity(counts) || counts.Any(c => c.FormatIssue != null || c.QuoteIssue != null ||
+                        c.PlaceholderSignature != first.PlaceholderSignature || c.PunctuationSignature != first.PunctuationSignature))
+                        result.Add(pair.Key, pair.Value);
+                }
+                return result;
             }
-            // Compare total line counts across files
+
             public Dictionary<string, int> GetLineCountDifferences(){
-                if (Parsers.Count == 0) return new Dictionary<string, int>();
-                int referenceCount = Parsers.First().TotalLineCount;
-                return Parsers.Where(p => p.TotalLineCount != referenceCount).ToDictionary(p => p.Files, p => p.TotalLineCount);
+                var result = new Dictionary<string, int>(Names);
+                LineCountReference = null;
+                if (!CanCompare) return result;
+                var groups = Parsers.GroupBy(p => p.TotalLineCount).OrderByDescending(g => g.Count()).ToList();
+                if (groups.Count == 1) return result;
+                bool noConsensus = groups[0].Count() <= Parsers.Count / 2;
+                int count = groups[0].Key;
+                LineCountReference = noConsensus ? (int?)null : count;
+                foreach (var parser in Parsers.Where(p => noConsensus || p.TotalLineCount != count))
+                    result.Add(parser.Files, parser.TotalLineCount);
+                return result;
             }
-            // Compare comments across files for differences
-            // Numbers in comments are ignored during comparison
-            public Dictionary<int, Dictionary<string, string>> GetCommentDifferences(){
-                var result = new Dictionary<int, Dictionary<string, string>>();
-                var allLines = Parsers.SelectMany(p => p.Comments.Keys).Distinct().OrderBy(x => x);
-                foreach (var line in allLines){
-                    var lineComments = new Dictionary<string, string>();
-                    foreach (var parser in Parsers){
-                        if (parser.Comments.TryGetValue(line, out var comment)){
-                            lineComments[parser.Files] = comment;
-                        }
-                    }
-                    if (lineComments.Count != Parsers.Count)
-                    {
-                        result[line] = lineComments;
+
+            public List<IniIssue> GetCommentIssues(){
+                var result = new List<IniIssue>();
+                if (!CanCompare) return result;
+                var anchors = Parsers.SelectMany(p => p.CommentText.Keys).Distinct(Names);
+                foreach (var anchor in anchors){
+                    var variants = Parsers.GroupBy(p => p.CommentText.TryGetValue(anchor,out var block)
+                        ? string.Join("\n",block.Select(NormalizeComment)) : "",StringComparer.Ordinal)
+                        .OrderByDescending(g => g.Count()).ToList();
+                    if (variants.Count == 1) continue;
+                    string key = anchor == "EOF" ? null : anchor.Substring(2);
+                    if (variants[0].Count() <= Parsers.Count / 2){
+                        var locations = variants.Select(g => string.Join(", ",g.Select(p => p.Files +
+                            (p.CommentLine.TryGetValue(anchor,out int line) ? ":" + line : ""))));
+                        result.Add(new IniIssue("",-1,key,"Comment",AnalysisMessage.CommentVariants,
+                            string.Join(" | ",locations)));
                         continue;
                     }
-                    if (lineComments.Count >= 2)
-                    {
-                        var normalizedComments = lineComments.ToDictionary(kvp => kvp.Key, kvp => NormalizeComment(kvp.Value));
-                        if (normalizedComments.Values.Distinct().Count() > 1){
-                            result[line] = lineComments;
-                        }
+                    string baseline = string.Join(", ",variants[0].Select(p => p.Files));
+                    foreach (var parser in variants.Skip(1).SelectMany(g => g)){
+                        int line = parser.CommentLine.TryGetValue(anchor,out int actualLine) ? actualLine : -1;
+                        if (line == -1 && anchor.StartsWith("K:",StringComparison.Ordinal) &&
+                            parser.ByIdentity.TryGetValue(anchor.Substring(2),out var entry)) line = entry.Line;
+                        result.Add(new IniIssue(parser.Files,line,key,"Comment",AnalysisMessage.CommentCommon,baseline));
                     }
                 }
                 return result;
             }
-            private static string NormalizeComment(string comment){
-                string normalized = Regex.Replace(Regex.Replace(comment, @"\d+", ""), @"\s+", " ").Trim().TrimStart(';').Trim();
-                if (normalized.IndexOf("Lang File", StringComparison.OrdinalIgnoreCase) >= 0)
-                    return "Lang File";
-                return normalized;
-            }
-            // Return line numbers of all keys in each file
-            public Dictionary<string, Dictionary<string, int>> GetKeyLineNumbers(){
-                var result = new Dictionary<string, Dictionary<string, int>>(StringComparer.OrdinalIgnoreCase);
-                foreach (var parser in Parsers){
-                    foreach (var entry in parser.Entries){
-                        if (!result.ContainsKey(entry.Key)) result[entry.Key] = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-                        if (!result[entry.Key].ContainsKey(parser.Files)) result[entry.Key][parser.Files] = entry.Line;
-                    }
-                }
-                return result;
-            }
-            // Get keys missing in one or more files
-            public Dictionary<string, List<string>> GetMissingKeys(){
-                var result = new Dictionary<string, List<string>>();
-                var allLangs = Parsers.Select(p => p.Files).ToList();
-                foreach (var kvp in KeyPresenceMap){
-                    var missing = allLangs.Except(kvp.Value).ToList();
-                    if (missing.Count > 0) result[kvp.Key] = missing;
-                }
-                return result;
-            }
-            // Get duplicate keys per file
-            public Dictionary<string, List<string>> GetDuplicateKeys(){
-                return Parsers.Where(p => p.DuplicateKeys.Count > 0).ToDictionary(p => p.Files, p => p.DuplicateKeys.ToList());
-            }
-            // Get section mismatches for keys across files
-            public Dictionary<string, Dictionary<string, string>> GetSectionMismatches(){
-                var result = new Dictionary<string, Dictionary<string, string>>();
-                foreach (var kvp in SectionMismatchMap){
-                    if (kvp.Value.Values.Any(v => v.Contains("|")) ||
-                        (kvp.Value.Count > 1 && kvp.Value.Values.Distinct(StringComparer.OrdinalIgnoreCase).Count() > 1))
-                        result[kvp.Key] = kvp.Value;
-                }
-                return result;
+
+            // Compatibility projection for callers that only need grouped comments.
+            public Dictionary<int, Dictionary<string, string>> GetCommentDifferences() =>
+                GetCommentIssues().GroupBy(i => i.Line).ToDictionary(g => g.Key,
+                    g => g.GroupBy(i => i.File, Names).ToDictionary(f => f.Key, f => string.Join(", ", f.Select(i => i.Key)), Names));
+
+            private static string NormalizeComment(string value){
+                return Regex.Replace(value.TrimStart(';','#').Trim(), @"\s+", " ");
             }
         }
+
+        private static readonly Regex Composite = new Regex(
+            @"^(?:[0-9]+|[\p{L}_][\p{L}\p{Nd}_.-]*)(?:\s*,\s*[+-]?[0-9]+)?(?::[^{}]*)?$", RegexOptions.CultureInvariant);
+        private static readonly Regex Printf = new Regex(
+            @"\G%(?<position>[1-9][0-9]*\$)?[-+0#' ]*(?:[0-9]+|\*(?:[1-9][0-9]*\$)?)?(?:\.(?:[0-9]*|\*(?:[1-9][0-9]*\$)?))?(?:hh|ll|[hlLzjt])?[diouxXeEfFgGaAcspn]",
+            RegexOptions.CultureInvariant);
+        private static readonly Regex NumberToken = new Regex(
+            @"(?:(?<![\p{L}\p{M}\p{Nd}])[+\-\u2212])?\p{Nd}+(?:(?:[.,\u066B\u066C]\p{Nd}+)|(?:[\u00A0\u202F\u2009\u0027\u2019\u02BC]\p{Nd}{3}(?!\p{Nd})))*",
+            RegexOptions.CultureInvariant);
+
+        private struct FormatSpan{
+            public int Start, Length;
+            public FormatSpan(int start, int length){ Start = start; Length = length; }
+        }
+
+        private static ContentCounts GetContentCounts(string value, bool chkPlc, bool chkPnc, bool chkQt, bool chkNum){
+            var counts = new ContentCounts();
+            var spans = new List<FormatSpan>();
+            var reorderable = new List<string>();
+            var printfSequence = new List<string>();
+            bool positional = false, sequential = false;
+            AnalysisMessage? issue = null;
+            int occurrence = 0;
+            for (int i = 0; i < value.Length;){
+                char c = value[i];
+                if (i + 1 < value.Length && (c == '{' || c == '}' || c == '%') && value[i + 1] == c){
+                    spans.Add(new FormatSpan(i, 2));
+                    i += 2;
+                    continue;
+                }
+                if (c == '{'){
+                    int end = value.IndexOf('}', i + 1);
+                    if (end >= 0 && Composite.IsMatch(value.Substring(i + 1, end - i - 1))){
+                        spans.Add(new FormatSpan(i, end - i + 1));
+                        reorderable.Add(value.Substring(i, end - i + 1));
+                        occurrence++;
+                        i = end + 1;
+                        continue;
+                    }
+                    if (issue == null) issue = AnalysisMessage.BadPlaceholder;
+                }else if (c == '}'){
+                    if (issue == null) issue = AnalysisMessage.UnescapedBrace;
+                }else if (c == '%'){
+                    var match = Printf.Match(value, i);
+                    // A blank before a word is usually a literal percent in translations, not the printf space flag.
+                    // An actual space-flag token is still accepted when it ends at a token boundary.
+                    if (match.Success && !(i + 1 < value.Length && char.IsWhiteSpace(value[i + 1]) &&
+                        i + match.Length < value.Length && char.IsLetter(value[i + match.Length]))){
+                        spans.Add(new FormatSpan(i, match.Length));
+                        if (match.Groups["position"].Success){
+                            positional = true;
+                            reorderable.Add(match.Value);
+                            if (Regex.IsMatch(match.Value, @"\*(?![1-9][0-9]*\$)")) sequential = true;
+                        }else{
+                            sequential = true;
+                            printfSequence.Add(match.Value);
+                        }
+                        occurrence++;
+                        i += match.Length;
+                        continue;
+                    }
+                }
+                i++;
+            }
+            if (positional && sequential && issue == null) issue = AnalysisMessage.MixedPrintf;
+            if (chkPlc){
+                counts.Placeholders = occurrence;
+                counts.PlaceholderSignature = string.Join(" · ", reorderable.OrderBy(s => s, StringComparer.Ordinal)
+                    .Select(s => s.Replace("·", "\\u00B7")).Concat(printfSequence));
+                counts.FormatIssue = issue;
+            }
+            var unmasked = value.ToCharArray();
+            foreach (var span in spans)
+                for (int j = span.Start; j < span.Start + span.Length; j++) unmasked[j] = ' ';
+            if (chkPnc){
+                var tokens = new List<string>();
+                var consumed = new HashSet<int>();
+                foreach (var span in spans){
+                    int before = span.Start - 1, after = span.Start + span.Length;
+                    while (before >= 0 && char.IsWhiteSpace(value[before])) before--;
+                    while (after < value.Length && char.IsWhiteSpace(value[after])) after++;
+                    if (before >= 0 && IsStructuralPunctuation(unmasked[before]) && consumed.Add(before)) tokens.Add(unmasked[before].ToString());
+                    if (after < value.Length && IsStructuralPunctuation(unmasked[after]) && consumed.Add(after)) tokens.Add(unmasked[after].ToString());
+                }
+                counts.Punctuation = tokens.Count;
+                counts.PunctuationSignature = string.Join(" ", tokens.OrderBy(s => s, StringComparer.Ordinal));
+            }
+            if (chkNum){
+                var numbers = NumberToken.Matches(AsciiDigits(unmasked)).Cast<Match>().Select(m => NormalizeNumber(m.Value)).ToArray();
+                counts.Numbers = numbers.Length;
+                counts.NumberSignature = string.Join(" · ", numbers);
+            }
+            if (chkQt){
+                counts.QuoteIssue = GetQuoteIssue(value, unmasked,out counts.QuoteToken);
+                counts.Quotes = counts.QuoteIssue == null ? 0 : 1;
+            }
+            return counts;
+        }
+
+        private static string AsciiDigits(char[] text){
+            var source = new string(text);
+            var result = new StringBuilder(text.Length);
+            for (int i = 0; i < source.Length;){
+                int width = char.IsSurrogatePair(source,i) ? 2 : 1;
+                int digit = CharUnicodeInfo.GetDecimalDigitValue(source,i);
+                if (digit >= 0) result.Append((char)('0' + digit));
+                else if (source[i] == '\uFF0E') result.Append('.');
+                else if (source[i] == '\uFF0C') result.Append(',');
+                else result.Append(source,i,width);
+                i += width;
+            }
+            return result.ToString();
+        }
+
+        // Unknown decimal conventions can yield more than one reading (for example 1.234).
+        // Only report a definite difference if no reading is shared by every translation at that position.
+        internal static bool HasNumberMismatch(IEnumerable<ContentCounts> values){
+            var columns = values.Select(v => string.IsNullOrEmpty(v.NumberSignature) ? new string[0] :
+                v.NumberSignature.Split(new[]{ " · " },StringSplitOptions.None)).ToArray();
+            if (columns.Length < 2) return false;
+            if (columns.Skip(1).Any(c => c.Length != columns[0].Length)) return true;
+            for (int i = 0; i < columns[0].Length; i++){
+                var common = new HashSet<string>(columns[0][i].Split('/'),StringComparer.Ordinal);
+                foreach (var column in columns.Skip(1)) common.IntersectWith(column[i].Split('/'));
+                if (common.Count == 0) return true;
+            }
+            return false;
+        }
+
+        internal static bool HasNumberAmbiguity(IEnumerable<ContentCounts> values){
+            var signatures = values.Select(v => v.NumberSignature ?? "").Distinct(StringComparer.Ordinal).ToArray();
+            return signatures.Length > 1 && signatures.Any(s => s.IndexOf('/') >= 0) && !HasNumberMismatch(values);
+        }
+
+        private static string NormalizeNumber(string number){
+            bool negative = number[0] == '-' || number[0] == '\u2212';
+            string raw = number.TrimStart('+','-','\u2212');
+            raw = raw.Replace("\u066C","").Replace("\u00A0","").Replace("\u202F","").Replace("\u2009","")
+                .Replace("'","").Replace("\u2019","").Replace("\u02BC","");
+            string sign = negative ? "-" : "";
+            if (raw.IndexOf('\u066B') >= 0)
+                return CanonicalNumber(raw.Replace(".","").Replace(",","").Replace('\u066B','.'),negative);
+
+            int dots = raw.Count(c => c == '.'), commas = raw.Count(c => c == ',');
+            if (dots + commas == 0) return CanonicalNumber(raw,negative);
+            char last = raw.LastIndexOf('.') > raw.LastIndexOf(',') ? '.' : ',';
+            char other = last == '.' ? ',' : '.';
+            int split = raw.LastIndexOf(last);
+            string integer = raw.Substring(0,split);
+            string fractional = raw.Substring(split+1);
+
+
+            if (dots > 0 && commas > 0){
+                if (raw.Count(c => c == last) != 1 || !ValidGroups(integer,other)) return sign + raw;
+                return CanonicalNumber(integer.Replace(other.ToString(),"") + "." + fractional,negative);
+            }
+            bool grouped = ValidGroups(raw,last);
+            if (dots + commas > 1){
+                if (grouped) return CanonicalNumber(raw.Replace(last.ToString(),""),negative);
+                return sign + raw; // Preserve version-like forms rather than converting them to a different number.
+            }
+            string decimalValue = CanonicalNumber(integer + "." + fractional,negative);
+            if (grouped){
+                string groupValue = CanonicalNumber(raw.Replace(last.ToString(),""),negative);
+                if (decimalValue != groupValue) return decimalValue + "/" + groupValue;
+            }
+            return decimalValue;
+        }
+
+        private static bool ValidGroups(string value,char separator){
+            if (value.IndexOf(separator) < 0) return value.All(c => c >= '0' && c <= '9');
+            string[] groups = value.Split(separator);
+            if (groups.Any(g => g.Length == 0 || g.Any(c => c < '0' || c > '9'))) return false;
+            return CheckGroupSizes(groups,new[]{3}) || CheckGroupSizes(groups,new[]{3,2});
+        }
+
+        private static bool CheckGroupSizes(string[] groups,int[] sizes){
+            int index = 0;
+            for (int i = groups.Length - 1; i > 0; i--){
+                int size = sizes[index];
+                if (size == 0 || groups[i].Length != size) return false;
+                if (index + 1 < sizes.Length) index++;
+            }
+            return sizes[index] == 0 || groups[0].Length <= sizes[index];
+        }
+
+        private static string CanonicalNumber(string raw,bool negative){
+            string[] pieces = raw.Split('.');
+            if (pieces.Length > 2 || pieces.Any(p => p.Length == 0 || p.Any(c => c < '0' || c > '9')))
+                return (negative ? "-" : "") + raw;
+            string whole = pieces[0].TrimStart('0');
+            if (whole.Length == 0) whole = "0";
+            string fraction = pieces.Length == 2 ? pieces[1].TrimEnd('0') : "";
+            return (negative && (whole != "0" || fraction.Length != 0) ? "-" : "") +
+                whole + (fraction.Length == 0 ? "" : "." + fraction);
+        }
+
+        private static UnicodeCategory CategoryAt(string text, int index){
+            if (index < 0 || index >= text.Length) return UnicodeCategory.OtherNotAssigned;
+            if (index > 0 && char.IsLowSurrogate(text[index]) && char.IsHighSurrogate(text[index-1])) index--;
+            return CharUnicodeInfo.GetUnicodeCategory(text,index);
+        }
+
+        private static bool IsWord(string text,int index){
+            var category = CategoryAt(text,index);
+            return category == UnicodeCategory.UppercaseLetter || category == UnicodeCategory.LowercaseLetter ||
+                category == UnicodeCategory.TitlecaseLetter || category == UnicodeCategory.ModifierLetter ||
+                category == UnicodeCategory.OtherLetter || category == UnicodeCategory.NonSpacingMark ||
+                category == UnicodeCategory.SpacingCombiningMark || category == UnicodeCategory.EnclosingMark;
+        }
+
+        private static bool IsGroupingApostrophe(string text,int index){
+            if (CategoryAt(text,index-1) != UnicodeCategory.DecimalDigitNumber) return false;
+            int next = index+1;
+            for (int i=0;i<3;i++){
+                if (CategoryAt(text,next) != UnicodeCategory.DecimalDigitNumber) return false;
+                next += char.IsSurrogatePair(text,next) ? 2 : 1;
+            }
+            return CategoryAt(text,next) != UnicodeCategory.DecimalDigitNumber;
+        }
+
+        private static AnalysisMessage? GetQuoteIssue(string value,char[] unmasked,out char token){
+            token = '\0';
+            var stack = new Stack<char>();
+            for (int i = 0; i < value.Length; i++){
+                char c = unmasked[i];
+                if (!QuoteChars.Contains(c)) continue;
+                int slashes = 0;
+                for (int j = i - 1; j >= 0 && value[j] == '\\'; j--) slashes++;
+                if ((slashes & 1) != 0) continue;
+                if ((c == '\'' || c == '\u2019') && IsGroupingApostrophe(value,i)) continue;
+                char prev = i > 0 ? value[i - 1] : '\0';
+                char next = i + 1 < value.Length ? value[i + 1] : '\0';
+                if ((c == '\'' || c == '\u2019' || c == '\u2018') && IsWord(value,i-1)){
+                    // A quote may attach directly to a word suffix. Inside an open pair,
+                    // honor that closer unless there is another closing quote ahead (e.g. 'don't stop').
+                    if (IsWord(value,i+1) && (stack.Count == 0 ||
+                        !Closes(stack.Peek(),c) || HasLaterCloser(value,unmasked,i+1,stack.Peek()))) continue;
+                    if (next == '{' || next == '%'){
+                        int end = i + 1;
+                        while (end < value.Length && unmasked[end] == ' ' && !char.IsWhiteSpace(value[end])) end++;
+                        bool explicitlyQuoted = end > i + 1 && end < value.Length && Closes(c == '\u2019' ? '\u2018' : c, unmasked[end]);
+                        bool latin = (prev >= 'A' && prev <= 'Z') || (prev >= 'a' && prev <= 'z') || (prev >= '\u00C0' && prev <= '\u024F');
+                        if (latin && !explicitlyQuoted) continue;
+                    }
+                }
+                if (stack.Count != 0 && Closes(stack.Peek(), c)){
+                    stack.Pop();
+                    continue;
+                }
+                // A trailing possessive apostrophe is not a missing quotation mark, unless a single quote is already open.
+                if ((c == '\'' || c == '\u2019') && IsWord(value,i-1) && !stack.Any(q => q == '\'' || q == '\u2018' || q == '\u201A') &&
+                    (prev == 's' || prev == 'S') && (next == '\0' || char.IsWhiteSpace(next) || char.IsPunctuation(next))) continue;
+                if (QuoteOpeners.Contains(c)) stack.Push(c);
+                else { token = c; return AnalysisMessage.UnexpectedQuote; }
+            }
+            if (stack.Count == 0) return null;
+            token = stack.Peek();
+            return AnalysisMessage.UnclosedQuote;
+        }
+
+        private static bool HasLaterCloser(string value,char[] unmasked,int start,char opener){
+            for (int j = start;j < unmasked.Length;j++){
+                char candidate = unmasked[j];
+                if (!Closes(opener,candidate)) continue;
+                int escapes = 0;
+                for (int k = j-1;k >= 0 && value[k] == '\\';k--) escapes++;
+                if ((escapes & 1) != 0 || IsGroupingApostrophe(value,j)) continue;
+                bool left = IsWord(value,j-1), right = IsWord(value,j+1);
+                if (!left && right) return false; // The next pair is starting, not closing this one.
+                if (j > 0 && !char.IsWhiteSpace(unmasked[j-1]) && !right) return true;
+            }
+            return false;
+        }
+        private const string QuoteOpeners = "'\"\u00AB\u00BB\u2018\u201A\u201C\u201D\u201E\u201F\u2039\u203A\u3008\u300A\u300C\u300E\u301D";
+        private const string QuoteChars = QuoteOpeners + "\u2019\u3009\u300B\u300D\u300F\u301E\u301F";
+        private static bool Closes(char open, char close){
+            switch (open){
+                case '\'': return close == '\'';
+                case '"': return close == '"';
+                case '\u00AB': return close == '\u00BB';
+                case '\u00BB': return close == '\u00AB';
+                case '\u2039': return close == '\u203A';
+                case '\u203A': return close == '\u2039';
+                case '\u2018': return close == '\u2019';
+                case '\u201A': return close == '\u2018' || close == '\u2019';
+                case '\u201C': return close == '\u201D';
+                case '\u201D': return close == '\u201D' || close == '\u201C';
+                case '\u201E': return close == '\u201C' || close == '\u201D';
+                case '\u201F': return close == '\u201D';
+                case '\u3008': return close == '\u3009';
+                case '\u300A': return close == '\u300B';
+                case '\u300C': return close == '\u300D';
+                case '\u300E': return close == '\u300F';
+                case '\u301D': return close == '\u301E' || close == '\u301F';
+                default: return false;
+            }
+        }
+        private static bool IsStructuralPunctuation(char c) => @"/\|_=@&<>*[]".Contains(c);
     }
 }
+
