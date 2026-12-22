@@ -31,7 +31,7 @@ msbuild Zafuse\Zafuse.sln /m /p:Configuration=Release /p:Platform=ARM64
 
 | Step | What to do |
 | --- | --- |
-| **Build** | Find the executables in `Zafuse/bin/x64/Release/` and `Zafuse/bin/ARM64/Release/`. Copy the tracked `z_langs/` folder from the x64 release directory next to an ARM64 build before running it. |
+| **Build** | Find the executables in `Zafuse/bin/x64/Release/` and `Zafuse/bin/ARM64/Release/`. Both use the tracked translations in `Zafuse/bin/x64/Release/z_langs/`. |
 | **Test** | Run the executable for your architecture and check the screens or features you changed. |
 | **Submit** | Work on a branch and open a focused pull request against `main`. Say what you tested, on which platform, and what remains untested. |
 
