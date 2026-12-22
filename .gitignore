@@ -1,0 +1,12 @@
+# Visual Studio local state
+.vs/
+*.user
+
+# Build output (source translations live in the x64 Release tree)
+/Zafuse/obj/
+/Zafuse/bin/*
+!/Zafuse/bin/x64/
+/Zafuse/bin/x64/*
+!/Zafuse/bin/x64/Release/
+/Zafuse/bin/x64/Release/*
+!/Zafuse/bin/x64/Release/z_langs/

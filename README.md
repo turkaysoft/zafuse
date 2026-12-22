@@ -1,100 +1,56 @@
-# Zafuse - Multi-INI Content Analysis Software
+<p align="center">
+  <img src="Zafuse/zafuse_images/zafuse_logo/ZafuseLogo.png" width="76" alt="">
+</p>
 
-[![GitHub downloads](https://img.shields.io/github/downloads/turkaysoft/zafuse/total?style=flat&color=1a893c&label=Downloads)](https://github.com/turkaysoft/zafuse/releases)
-[![GitHub stars](https://img.shields.io/github/stars/turkaysoft/zafuse?style=flat&color=0062cc&label=Stars)](https://github.com/turkaysoft/zafuse/stargazers)
-[![GitHub release](https://img.shields.io/github/v/release/turkaysoft/zafuse?style=flat&color=5a32a3&label=Latest%20Release)](https://github.com/turkaysoft/zafuse/releases/latest)
-[![Platform](https://img.shields.io/badge/platform-Windows-b31d28?style=flat&label=Platform)](https://github.com/turkaysoft/zafuse)
+<h1 align="center">Zafuse</h1>
 
-**Zafuse** is a high-performance **INI analysis tool** developed by **Eray Türkay**. Engineered for speed and precision, it is specifically designed to detect inconsistencies in multi-language configuration files. Whether you are managing complex localization datasets or auditing large-scale software configs, Zafuse pinpointing missing or desynchronized data with absolute precision.
+<p align="center">
+  <strong>Portable INI file comparison and analysis for Windows.</strong><br>
+  Built by Eray Türkay.
+</p>
 
----
+<p align="center">
+  <a href="https://github.com/turkaysoft/zafuse/releases/latest"><img src="https://img.shields.io/badge/Download-Zafuse-5a32a3?style=for-the-badge&amp;logo=github" height="28" alt="Download the latest release of Zafuse"></a>
+  <a href="https://buymeacoffee.com/turkaysoft"><img src="https://img.shields.io/badge/Buy%20Me%20A%20Coffee-Donate-0a6628?style=for-the-badge&amp;logo=buy-me-a-coffee&amp;logoColor=white" height="28" alt="Buy Me a Coffee"></a>
+</p>
 
-### Donate
-You can support this project by making a donation to help ensure its sustainability and the development of new features.
+<p align="center">
+  <a href="https://github.com/turkaysoft/zafuse/releases"><img src="https://img.shields.io/github/downloads/turkaysoft/zafuse/total?style=flat&amp;color=1a893c&amp;label=Downloads" alt="GitHub downloads"></a>
+  <a href="https://github.com/turkaysoft/zafuse/stargazers"><img src="https://img.shields.io/github/stars/turkaysoft/zafuse?style=flat&amp;color=0062cc&amp;label=Stars" alt="GitHub stars"></a>
+  <a href="https://github.com/turkaysoft/zafuse/releases/latest"><img src="https://img.shields.io/github/v/release/turkaysoft/zafuse?style=flat&amp;color=5a32a3&amp;label=Latest%20Release" alt="GitHub release"></a>
+  <a href="https://github.com/turkaysoft/zafuse"><img src="https://img.shields.io/badge/platform-Windows-b31d28?style=flat&amp;label=Platform" alt="Platform"></a>
+</p>
 
-[![Buy Me A Coffee](https://img.shields.io/badge/Buy%20Me%20A%20Coffee-Donate-0a6628?style=flat&logo=buy-me-a-coffee&logoColor=white)](https://buymeacoffee.com/turkaysoft)
+<p align="center">
+  <img src="https://github.com/user-attachments/assets/2dbb2885-52c7-40c9-b03c-edee2dc68c7d" width="900" alt="Zafuse's Windows interface showing INI analysis results">
+</p>
 
----
+## Explore Zafuse
 
-## Key Features
+| Area | What you can do |
+| --- | --- |
+| **INI comparison** | Find missing sections, keys, and values across INI files, with file and line details. |
+| **Syntax and structure** | Detect malformed entries, duplicate keys, and inconsistent empty values. |
+| **Content checks** | Compare placeholders, punctuation, quotation marks, numbers, and comments. Toggle checks with F6–F10. |
+| **Localized text** | Read UTF-8 and BOM-marked UTF-16 and UTF-32 files. Flag ambiguous localized number formats for review. |
+| **Reports** | Export findings to review differences and share them with your team. |
 
-* **Privacy First:** Your data stays on your machine; no information is transferred to external servers.
-* **Pure Performance:** Developed exclusively in **C# and .NET Framework** with no external libraries or dependencies.
-* **Portable:** No installation required. Just download it, extract all files from the ZIP, select the appropriate architecture, and run it.
-* **Deep INI Comparison:** Audits keys, sections, and values across languages to find desynchronized data down to the specific line number.
-* **Specialized Audit Layers:** Leverages a custom engine to detect punctuation errors, quotation marks, and placeholder inconsistencies.
-* **Dynamic Customization:** Toggle analysis layers on-the-fly via **F6, F7, F8, F9, and F10** shortcuts during runtime.
-* **Ultra-Fast Scanning:** Capable of analyzing massive datasets (thousands of lines) in less than half a second.
-* **Professional Reporting:** Export detected inconsistencies and duplicate keys as rapid developer-focused debugging reports.
-* **Modern UI:** Clean, intuitive interface compatible with Windows 11 design language, featuring Light, Dark, and System themes.
-* **Multilingual:** It supports 15 different languages, primarily English. You can access the supported languages here: [Supported Languages](https://github.com/turkaysoft/zafuse/discussions/1)
-* **Built-in Update Mechanism:** It features a built-in smart update mechanism developed specifically by **Türkaysoft**.
+Available in **15 languages** with light, dark, and system themes. The Zafuse app uses no third-party libraries.
 
----
+## Get started
 
-## Interface Preview
+| Step | What to do |
+| --- | --- |
+| **Download** | Get the ZIP from the [latest release](https://github.com/turkaysoft/zafuse/releases/latest). |
+| **Extract** | Unzip all files into one folder. No installer is needed. |
+| **Run** | Open `Zafuse_x64.exe` on x64 PCs or `Zafuse_arm64.exe` on ARM64 PCs. |
+| **Requirements** | Windows 10 22H2 (x64) or Windows 11 (x64 or ARM64), [.NET Framework 4.8.1](https://dotnet.microsoft.com/en-us/download/dotnet-framework/net481), and at least 50 MB of free RAM. |
 
-<img width="1010" height="633" alt="Zafuse UI" src="https://github.com/user-attachments/assets/2dbb2885-52c7-40c9-b03c-edee2dc68c7d" />
+## Help and contribute
 
----
-
-## Getting Started
-
-1.  Navigate to the **[Releases](https://github.com/turkaysoft/zafuse/releases/latest)** page.
-2.  Download the latest ZIP file.
-3.  **Extract all files from the ZIP** (Important: Application requires all folder contents to run correctly).
-4.  Launch the executable corresponding to your architecture:
-    * `Zafuse_x64.exe`: For standard 64-bit Intel/AMD systems.
-    * `Zafuse_arm64.exe`: For ARM-based devices like Surface Pro.
-
----
-
-## Translation Support
-
-* **Translation Support:** Community-driven localization via the official [Translation Guide](https://github.com/turkaysoft/zafuse/discussions/1).
-
----
-
-## System Requirements
-
-| Feature | Minimum Requirements | Recommended Requirements |
-| :--- | :--- | :--- |
-| **OS** | Windows 10 22H2 x64 | Windows 11 25H2 x64 |
-| **CPU** | x64 or ARM64 | x64 or ARM64 |
-| **RAM** | 50 MB Free RAM | 75 MB Free RAM |
-| **.NET** | .NET Framework 4.8.1 | .NET Framework 4.8.1 |
-
----
-
-## Shortcut Keys
-
-| Shortcut | Action |
-|--|--|
-| `F1` | Light Theme |
-| `F2` | Dark Theme |
-| `F3` | System Theme |
-| `F4` | Starting With: Windowed |
-| `F5` | Starting With: Full Screen |
-| `F6` | Analysis Mode: Placeholders |
-| `F7` | Analysis Mode: Punctuation Marks |
-| `F8` | Analysis Mode: Quotation Marks |
-| `F9` | Analysis Mode: Numbers |
-| `F10` | Analysis Mode: Comment Lines |
-| `F11` | Check Updates |
-| `F12` | About |
-| `CTRL + Alt + D` | Donate Page |
-| `ESC` | Clear Selection |
-
----
-
-## Security
-
-* **Zero Data Export Policy:** Your privacy is our priority; no data leaves your machine.
-* **No Dependencies:** Developed entirely from scratch using its own source code, there are no risks from security vulnerabilities in third-party libraries.
-* **Open Source:** All source code for the program is open and can be reviewed by anyone.
-
----
-
-## License
-
-This software is offered free of charge as part of the **Türkaysoft solutions package** and is protected under the [**MIT License**](https://github.com/turkaysoft/zafuse?tab=MIT-1-ov-file).
+| Need | Where to go |
+| --- | --- |
+| **Project** | [Official website](https://turkaysoft.com/zafuse) · [MIT license](LICENSE) |
+| **Help** | [Ask a question](https://github.com/turkaysoft/zafuse/discussions/categories/q-a) · [Report a bug](https://github.com/turkaysoft/zafuse/issues/new/choose) |
+| **Contribute** | [Contribution guide](CONTRIBUTING.md) · [Help translate](https://github.com/turkaysoft/zafuse/discussions/1) |
+| **Privacy and security** | [Privacy policy](https://turkaysoft.com/privacy-policy) · [Security reporting](SECURITY.md) |

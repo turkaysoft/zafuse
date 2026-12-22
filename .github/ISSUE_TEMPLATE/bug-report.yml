@@ -1,0 +1,56 @@
+name: Bug report
+description: Report a reproducible problem in the latest stable Zafuse release.
+title: "[Bug] "
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Search existing issues first. For troubleshooting questions, use [Discussions Q&A](https://github.com/turkaysoft/zafuse/discussions/categories/q-a).
+        Report security vulnerabilities [privately](https://github.com/turkaysoft/zafuse/security/advisories/new), not in this form.
+  - type: input
+    id: zafuse-version
+    attributes:
+      label: Zafuse version
+      placeholder: "v26.14"
+    validations:
+      required: true
+  - type: input
+    id: windows-build
+    attributes:
+      label: Windows version and build
+      description: Run winver to find your Windows version and OS build number.
+      placeholder: "Windows 11 25H2, build 26200.x"
+    validations:
+      required: true
+  - type: dropdown
+    id: architecture
+    attributes:
+      label: Zafuse executable
+      options:
+        - Zafuse_x64.exe
+        - Zafuse_arm64.exe
+        - Not sure
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      placeholder: Tell us which INI files and analysis options reproduce the problem.
+    validations:
+      required: true
+  - type: textarea
+    id: observed
+    attributes:
+      label: Expected and actual behavior
+      description: Describe what you expected to see and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Screenshots or diagnostics (optional)
+      description: |
+        Issues and their attachments are public. Use a minimal example and remove private paths, personal information, and credentials from INI files and reports before uploading.
+        Do not attach raw crash dumps or post security details here.
