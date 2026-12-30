@@ -22,7 +22,7 @@
 </p>
 
 <p align="center">
-  <img src="https://github.com/user-attachments/assets/2dbb2885-52c7-40c9-b03c-edee2dc68c7d" width="900" alt="Zafuse's Windows interface showing INI analysis results">
+  <img width="1010" height="633" alt="Zafuse UI" src="https://github.com/user-attachments/assets/2f7f8ec9-0a94-44ae-b825-b03c2d24d256" />
 </p>
 
 ## Explore Zafuse
